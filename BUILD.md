@@ -64,5 +64,5 @@ g++ -w -fno-exceptions -static-libgcc -static-libstdc++ -D_UNIX_ -Dstricmp=strca
 ## Quick test
 
 ```sh
-./c-- test.c -lst
+./c-- tests/array_index_precedence.c -lst
 ```
