@@ -80,9 +80,19 @@ static int IsDemoted(const char *file,unsigned int line,int tok)
 	return FALSE;
 }
 
+#ifdef _KOS_
+static void AddNativeDemotion(int tok,unsigned int line,const char *file)
+{
+	AddRec(&demoted,&numdemoted,&maxdemoted,file,line,tok);
+}
+#endif
+
 /* read the demotion list written by the previous passes */
 void AutoJumpLoad()
 {
+#ifdef _KOS_
+	if(!AutoJumpKosLoad(AddNativeDemotion))exit(43);
+#else
 	FILE *f=fopen_utf8(autojumpfile,"rt");
 	char buf[1024];
 	if(f==NULL)return;
@@ -98,6 +108,7 @@ void AutoJumpLoad()
 		AddRec(&demoted,&numdemoted,&maxdemoted,p,line,t);
 	}
 	fclose(f);
+#endif
 }
 
 /* lexer hook: a lower case keyword token was just read */
@@ -133,11 +144,15 @@ int AutoJumpFailed(int tok,unsigned int line,unsigned int file)
 	}
 	if(best==NULL)return FALSE;
 	if(!IsDemoted(best->file,best->line,tok)){
+#ifdef _KOS_
+		if(!AutoJumpKosRecord(tok,best->line,best->file))exit(43);
+#else
 		FILE *f=fopen_utf8(autojumpfile,"at");
 		if(f){
 			fprintf(f,"%d %u\t%s\n",tok,best->line,best->file);
 			fclose(f);
 		}
+#endif
 		AddRec(&demoted,&numdemoted,&maxdemoted,best->file,best->line,tok);
 		autojumpnew++;
 	}

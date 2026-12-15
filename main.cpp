@@ -289,6 +289,9 @@ void ErrOpenFile(char *str)
 }
 
 unsigned char autojump=FALSE;	/* -AJ */
+#ifdef _KOS_
+static char **nativeArgv;
+#endif
 
 #if defined(_WIN32_)||defined(_UNIX_)
 static char **ajargv=NULL;	/* copy of the command line: main() edits argv */
@@ -486,6 +489,18 @@ int count;
 unsigned char pari=FALSE;
 	char *buffer;
 	int ajpass=FALSE;
+#ifdef _KOS_
+	if(AutoJumpKosEnter(argc,argv)) {
+		/* Normal console output is kept on the final child pass. */
+	}
+	else {
+		nativeArgv=(char **)malloc((argc+1)*sizeof(char *));
+		if(nativeArgv)for(int i=0;i<argc;i++){
+			nativeArgv[i]=strdup(argv[i]);
+			if(!nativeArgv[i]){nativeArgv=NULL;break;}
+		}
+	}
+#endif
 
 #if defined(_WIN32_)||defined(_UNIX_)
 	ajargc=argc;
@@ -589,8 +604,12 @@ srcarg:
 		if(code>=0)exit(code);
 	}
 #elif defined(_KOS_)
-	/* The native filesystem does not guarantee exclusive scratch creation. */
-	if(autojump)puts("-AJ: private scratch is unavailable on KolibriOS; compiling with the jumps as written");
+	if(autojump&&autojumpfile==NULL){
+		fflush(stdout);
+		int code=nativeArgv?AutoJumpKosDrive(argc,nativeArgv):-1;
+		if(code>=0)exit(code);
+		puts("-AJ: native passes failed; compiling with the jumps as written");
+	}
 #endif
 	if(autojumpfile)AutoJumpLoad();
 	InitDefineConst();

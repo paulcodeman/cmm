@@ -522,6 +522,13 @@ void AutoJumpLoad();
 int AutoJumpPromote(int tok);
 int AutoJumpFailed(int tok,unsigned int line,unsigned int file);
 int AutoJumpFailedName(char *type,unsigned int line,unsigned int file);
+#ifdef _KOS_
+bool AutoJumpKosEnter(int &argc,char **&argv);
+int AutoJumpKosDrive(int argc,char **argv);
+bool AutoJumpKosRecord(int tok,unsigned int line,const char *file);
+bool AutoJumpKosLoad(void (*add)(int,unsigned int,const char *));
+void AutoJumpKosExit(int code);
+#endif
 #define E_AUTOJUMP_RETRY 42	/* -AJPASS exit code: statements were demoted, run again */
 void declareanonim();
 void declareunion();

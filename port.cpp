@@ -158,7 +158,9 @@ char * getcwd (char *buffer, int size)
 		return 0;
 }
 
+extern void AutoJumpKosExit(int code);
 void exit(int a){
+	AutoJumpKosExit(a);
 	__asm__ __volatile__("int $0x40"::"a"(-1));
 }
 
