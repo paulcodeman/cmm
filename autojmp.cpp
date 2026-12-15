@@ -83,7 +83,7 @@ static int IsDemoted(const char *file,unsigned int line,int tok)
 /* read the demotion list written by the previous passes */
 void AutoJumpLoad()
 {
-	FILE *f=fopen(autojumpfile,"rt");
+	FILE *f=fopen_utf8(autojumpfile,"rt");
 	char buf[1024];
 	if(f==NULL)return;
 	while(fgets(buf,sizeof(buf),f)){
@@ -133,7 +133,7 @@ int AutoJumpFailed(int tok,unsigned int line,unsigned int file)
 	}
 	if(best==NULL)return FALSE;
 	if(!IsDemoted(best->file,best->line,tok)){
-		FILE *f=fopen(autojumpfile,"at");
+		FILE *f=fopen_utf8(autojumpfile,"at");
 		if(f){
 			fprintf(f,"%d %u\t%s\n",tok,best->line,best->file);
 			fclose(f);
