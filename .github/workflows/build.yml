@@ -2,7 +2,7 @@ name: Build
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'ci/**']
     tags: ['v*']
   pull_request:
     branches: [main]
@@ -43,6 +43,10 @@ jobs:
 
       - name: Build
         run: make -f ${{ matrix.makefile }}
+
+      - name: Test -AJ scratch isolation
+        if: startsWith(matrix.name, 'linux-')
+        run: python3 tests/autojump_scratch.py ./${{ matrix.binary }}
 
       - uses: actions/upload-artifact@v7
         with:

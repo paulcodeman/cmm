@@ -19,6 +19,10 @@
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
+#ifdef _UNIX_
+#include <sys/wait.h>
+#include <errno.h>
+#endif
 #include "tok.h"
 
 #ifdef _KOS_
@@ -161,6 +165,8 @@ const char *usage[]={
 "-MER=##    set maximum number errors  -X     disable SPHINX C-- header in output",
 "-NW=##     disable selected warnings  -WE=## selected warning will be error",
 "-V         verbose token debug trace (stdout)",
+"-AJ        automatic short jumps: if/else/while/for/return/break/continue/",
+"           goto/switch get the short form wherever it fits (compiles several times)",
 //" -SCD        split code and date",
 NULL};
 
@@ -184,7 +190,7 @@ const char *dir[]={
 #ifdef OPTVARCONST
 	"ORV",
 #endif
-   "MAP",  "WE",   "EXT",   "OPATH", "ONAME", "V", NULL};
+   "MAP",  "WE",   "EXT",   "OPATH", "ONAME", "V", "AJ", "AJPASS", NULL};
 
 enum {
 	c_me,    c_key,     c_sym,   c_lasm,   c_endinfo=c_lasm,
@@ -207,7 +213,7 @@ enum {
 #ifdef OPTVARCONST
 	c_orv,
 #endif
-	c_map,   c_we,      c_ext,   c_opath, c_oname, c_v, c_end};
+	c_map,   c_we,      c_ext,   c_opath, c_oname, c_v, c_aj, c_ajpass, c_end};
 
 #define NUMEXT 6	//число разрешенных расширений компилируемого файла
 char extcompile[NUMEXT][4]={"c--","cmm","c","h--","hmm","h"};
@@ -282,6 +288,182 @@ void ErrOpenFile(char *str)
 	printf("Unable to open file %s.\n",str);
 }
 
+unsigned char autojump=FALSE;	/* -AJ */
+#ifdef _KOS_
+static char **nativeArgv;
+#endif
+
+#if defined(_WIN32_)||defined(_UNIX_)
+static char **ajargv=NULL;	/* copy of the command line: main() edits argv */
+static int ajargc=0;
+
+#ifdef _WIN32_
+/* Use the wide APIs for both the system temp directory and its contents. */
+static int AJWidePath(const char *path,wchar_t *wide,int size)
+{
+	return MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,path,-1,wide,size)!=0;
+}
+
+static int AutoJumpTempDir(char *dir,size_t size)
+{
+	wchar_t root[MAX_PATH],candidate[MAX_PATH];
+	DWORD n=GetTempPathW(MAX_PATH,root);
+	if(n==0||n>=MAX_PATH)return FALSE;
+	for(unsigned int i=0;i<64;i++){
+		int written=_snwprintf(candidate,MAX_PATH,L"%lscmm-aj-%08lx-%08lx-%u",
+			root,(unsigned long)GetCurrentProcessId(),(unsigned long)GetTickCount(),i);
+		if(written<0||written>=MAX_PATH)return FALSE;
+		if(CreateDirectoryW(candidate,NULL)){
+			if(WideCharToMultiByte(CP_UTF8,0,candidate,-1,dir,(int)size,NULL,NULL))return TRUE;
+			RemoveDirectoryW(candidate);
+			return FALSE;
+		}
+		DWORD error=GetLastError();
+		if(error!=ERROR_ALREADY_EXISTS&&error!=ERROR_FILE_EXISTS)return FALSE;
+	}
+	return FALSE;
+}
+
+static void AutoJumpRemove(const char *path,int directory)
+{
+	wchar_t wide[MAX_PATH];
+	if(!AJWidePath(path,wide,MAX_PATH))return;
+	if(directory)RemoveDirectoryW(wide);
+	else DeleteFileW(wide);
+}
+
+static FILE *AutoJumpReport(const char *path)
+{
+	wchar_t wide[MAX_PATH];
+	if(!AJWidePath(path,wide,MAX_PATH))return NULL;
+	return _wfreopen(wide,L"w",stdout);
+}
+#else
+static int AutoJumpTempDir(char *dir,size_t size)
+{
+	const char *tmp=getenv("TMPDIR");
+	if(tmp==NULL||*tmp==0)tmp="/tmp";
+	int n=snprintf(dir,size,"%s/cmm-aj-XXXXXX",tmp);
+	return n>=0&&(size_t)n<size&&mkdtemp(dir)!=NULL;
+}
+
+static void AutoJumpRemove(const char *path,int directory)
+{
+	if(directory)rmdir(path);
+	else unlink(path);
+}
+
+static FILE *AutoJumpReport(const char *path)
+{
+	return freopen(path,"w",stdout);
+}
+#endif
+
+/* run this compiler once more with -AJPASS=<passfile> added to the command
+   line; returns its exit code, or -1 if it could not be run or crashed */
+static int AutoJumpSpawn(const char *passfile)
+{
+#ifdef _WIN32_
+	wchar_t exe[4096];
+	wchar_t wpass[4096];
+	if(GetModuleFileNameW(NULL,exe,4096)==0)return -1;
+	if(MultiByteToWideChar(CP_UTF8,0,passfile,-1,wpass,4096)==0)return -1;
+	LPWSTR cl=GetCommandLineW();
+	size_t n=wcslen(cl)+wcslen(wpass)+32;
+	wchar_t *cmd=(wchar_t *)malloc(n*sizeof(wchar_t));
+	if(cmd==NULL)return -1;
+	_snwprintf(cmd,n,L"%ls \"-AJPASS=%ls\"",cl,wpass);
+	cmd[n-1]=0;
+	STARTUPINFOW si;
+	PROCESS_INFORMATION pi;
+	memset(&si,0,sizeof(si));
+	si.cb=sizeof(si);
+	if(!CreateProcessW(exe,cmd,NULL,NULL,FALSE,0,NULL,NULL,&si,&pi)){
+		free(cmd);
+		return -1;
+	}
+	free(cmd);
+	WaitForSingleObject(pi.hProcess,INFINITE);
+	DWORD code=(DWORD)-1;
+	GetExitCodeProcess(pi.hProcess,&code);
+	CloseHandle(pi.hThread);
+	CloseHandle(pi.hProcess);
+	return code>255?-1:(int)code;
+#else
+	char **args=(char **)malloc((ajargc+2)*sizeof(char *));
+	char *passarg=(char *)malloc(strlen(passfile)+16);
+	if(args==NULL||passarg==NULL){
+		free(args);
+		free(passarg);
+		return -1;
+	}
+	sprintf(passarg,"-AJPASS=%s",passfile);
+	for(int i=0;i<ajargc;i++)args[i]=ajargv[i];
+	args[ajargc]=passarg;
+	args[ajargc+1]=NULL;
+	fflush(stdout);
+	pid_t pid=fork();
+	if(pid<0){
+		free(args);
+		free(passarg);
+		return -1;
+	}
+	if(pid==0){
+		execv("/proc/self/exe",args);
+		execvp(args[0],args);
+		_exit(127);
+	}
+	int status;
+	pid_t waited;
+	do waited=waitpid(pid,&status,0); while(waited<0&&errno==EINTR);
+	free(args);
+	free(passarg);
+	if(waited<0)return -1;
+	if(!WIFEXITED(status))return -1;
+	return WEXITSTATUS(status)==127?-1:WEXITSTATUS(status);
+#endif
+}
+
+/* -AJ driver: compile in child passes until no statement needs demoting.
+   Returns the exit code of the final pass, or -1 to compile here instead. */
+static int AutoJumpDrive()
+{
+	char dir[4096],passfile[4200],outfile[4300];
+	int code=-1;
+	if(!AutoJumpTempDir(dir,sizeof(dir))){
+		puts("-AJ: could not create a private temporary directory; compiling with the jumps as written");
+		return -1;
+	}
+	snprintf(passfile,sizeof(passfile),"%s/pass",dir);
+	snprintf(outfile,sizeof(outfile),"%s.out",passfile);
+	for(int pass=0,crash=0;pass<16;){
+		code=AutoJumpSpawn(passfile);
+		if(code<0||code>e_manyinclude&&code!=E_AUTOJUMP_RETRY){
+			if(++crash<3)continue;	/* c-- itself occasionally crashes: retry */
+			code=-1;
+			break;
+		}
+		if(code!=E_AUTOJUMP_RETRY)break;
+		pass++;
+	}
+	if(code==E_AUTOJUMP_RETRY)code=-1;
+	if(code>=0){
+		FILE *f=fopen_utf8(outfile,"rb");
+		if(f){
+			char buf[4096];
+			size_t n;
+			while((n=fread(buf,1,sizeof(buf),f))>0)fwrite(buf,1,n,stdout);
+			fclose(f);
+		}
+	}
+	else puts("-AJ: automatic short jumps failed, compiling with the jumps as written");
+	AutoJumpRemove(passfile,FALSE);
+	AutoJumpRemove(outfile,FALSE);
+	AutoJumpRemove(dir,TRUE);
+	return code;
+}
+#endif
+
 int main(int argc,char *argv[])
 {
 #ifdef _WIN32_
@@ -306,10 +488,39 @@ int main(int argc,char *argv[])
 int count;
 unsigned char pari=FALSE;
 	char *buffer;
+	int ajpass=FALSE;
+#ifdef _KOS_
+	if(AutoJumpKosEnter(argc,argv)) {
+		/* Normal console output is kept on the final child pass. */
+	}
+	else {
+		nativeArgv=(char **)malloc((argc+1)*sizeof(char *));
+		if(nativeArgv)for(int i=0;i<argc;i++){
+			nativeArgv[i]=strdup(argv[i]);
+			if(!nativeArgv[i]){nativeArgv=NULL;break;}
+		}
+	}
+#endif
+
+#if defined(_WIN32_)||defined(_UNIX_)
+	ajargc=argc;
+	ajargv=(char **)malloc((argc+1)*sizeof(char *));
+	for(count=0;count<argc;count++){
+		ajargv[count]=strdup(argv[count]);
+		if((argv[count][0]=='-'||argv[count][0]=='/')&&strnicmp(argv[count]+1,"AJPASS=",7)==0){
+			/* a -AJ pass: its report goes to a file, the driver prints the last one */
+			char outfile[4300];
+			snprintf(outfile,sizeof(outfile),"%s.out",argv[count]+8);
+			if(AutoJumpReport(outfile)==NULL)return -1;
+			ajpass=TRUE;
+		}
+	}
+	ajargv[argc]=NULL;
+#endif
 
 	char compiler_ver[64];
 	snprintf(compiler_ver, 64, "\nSPHINX C-- Compiler   Version %d.%d%s   %s\r\n",ver1,ver2,betta,__DATE__);
-	puts(compiler_ver);
+	if(!ajpass)puts(compiler_ver);
 #ifdef _KOS_
 	con_set_title(compiler_ver);
 #endif
@@ -336,9 +547,20 @@ unsigned char pari=FALSE;
 		for(count=1;count<argc;count++){ //обработка командной строки
 			if(argv[count][0]=='/'||argv[count][0]=='-'){
 			//if(argv[count][0]=='-'){
+#ifdef _KOS_
+				/* KolibriOS paths start with '/': an existing file is the source, not an option */
+				FILE *argf;
+				if(argv[count][0]=='/'&&(argf=fopen(argv[count],"rb"))!=NULL){
+					fclose(argf);
+					goto srcarg;
+				}
+#endif
 				if(SelectComand(argv[count]+1,&count)==c_end) BadCommandLine(argv[count]);
 			}
 			else{
+#ifdef _KOS_
+srcarg:
+#endif
 				if(pari==FALSE){
 					rawfilename=argv[count];
 					pari=TRUE;
@@ -375,8 +597,24 @@ unsigned char pari=FALSE;
 	time(&systime); //текущее время
 	memcpy(&timeptr,localtime(&systime),sizeof(tm));
 	if(kexmode)addconsttotree("KEX_MODE",TRUE);
+#if defined(_WIN32_)||defined(_UNIX_)
+	if(autojump&&autojumpfile==NULL){
+		fflush(stdout);
+		int code=AutoJumpDrive();
+		if(code>=0)exit(code);
+	}
+#elif defined(_KOS_)
+	if(autojump&&autojumpfile==NULL){
+		fflush(stdout);
+		int code=nativeArgv?AutoJumpKosDrive(argc,nativeArgv):-1;
+		if(code>=0)exit(code);
+		puts("-AJ: native passes failed; compiling with the jumps as written");
+	}
+#endif
+	if(autojumpfile)AutoJumpLoad();
 	InitDefineConst();
 	compile();
+	if(autojumpfile&&autojumpnew)exit(E_AUTOJUMP_RETRY);
 	if(error==0)exit(e_ok);
 	exit(e_someerrors);
 	return 0;
@@ -646,7 +884,7 @@ char *p,*q;
 	while(isspace(*p))p++;	//пока незначащие символы
 	while(*p)*q++=*p++;     //переместить строку
 	*q='\0';
-	for(i=strlen(st)-1;isspace(st[i])&&i>=0;i--);
+	for(i=strlen(st)-1;i>=0&&isspace(st[i]);i--);
 	st[i+1]='\0';
 }
 
@@ -1139,6 +1377,17 @@ nexpardll:
 				case c_v:
 					verbosedebug=(unsigned char)1^neg;
 					break;
+				case c_aj:
+					autojump=(unsigned char)1^neg;
+					break;
+				case c_ajpass:
+#if defined(_WIN32_)||defined(_UNIX_)
+					if(ptr==NULL)return c_end;
+					if(autojumpfile==NULL)autojumpfile=strdup(ptr);
+					break;
+#else
+					return c_end;
+#endif
 			}
 			break;
 		}
@@ -1260,9 +1509,7 @@ void * MALLOC (unsigned long size)
 void *mem;
 	mem=malloc(size);
 	if(mem==NULL)OutMemory();
-#ifdef _UNIX_
 	else memset(mem,0,size);
-#endif
 
 //	if(((unsigned long)mem+size)>maxusedmem)maxusedmem=(unsigned long)mem+size;
 
